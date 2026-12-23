@@ -317,6 +317,11 @@ impl DriveClient {
         Ok(entry(self.drive.open(&node)?))
     }
 
+    /// The narrow keys photo backup runs with while the app is locked (JSON; secret: keep it in secure storage).
+    pub fn backup_grant(&self, folder_id: String) -> Result<String, DriveError> {
+        Ok(serde_json::to_string(&self.drive.backup_grant(&folder_id)?).expect("grant serialises"))
+    }
+
     /// Shared with you, newest first; their folders open with `children` like your own.
     pub fn shared_with_me(&self) -> Result<Vec<SharedEntry>, DriveError> {
         Ok(self.drive.shared_with_me()?.into_iter().map(|(s, item)| SharedEntry { share_id: s.id, from: s.from, role: s.role, entry: entry(item) }).collect())
@@ -380,22 +385,60 @@ mod tests {
 
 impl DriveClient {
     #[allow(clippy::too_many_arguments)]
-    fn upload_file(&self, mut f: File, name: String, media_type: String, modified_ms: Option<i64>, parent_id: Option<String>, existing_id: Option<String>, thumbnail: Option<Vec<u8>>, transfer: Arc<dyn Transfer>) -> Result<Entry, DriveError> {
-        let size = f.metadata().map_err(|e| DriveError::Failed { reason: e.to_string() })?.len();
-        let meta = Meta {
-            v: 1,
-            name,
-            kind: Kind::File,
-            media_type: Some(media_type),
-            size: Some(size),
-            modified: modified_ms.map(core::drive::iso_from_unix_millis),
-        };
-        let target = match (existing_id, parent_id) {
-            (Some(file), _) => UploadTarget::NewVersion { file },
-            (None, Some(parent)) => UploadTarget::NewFile { parent },
-            (None, None) => return Err(DriveError::Failed { reason: "upload needs a folder or a file".into() }),
-        };
-        let node = self.drive.upload(target, meta, size, &mut f, thumbnail.as_deref(), &mut |done| transfer.progress(done as i64, size as i64))?;
-        Ok(entry(self.drive.open(&node)?))
+    fn upload_file(&self, f: File, name: String, media_type: String, modified_ms: Option<i64>, parent_id: Option<String>, existing_id: Option<String>, thumbnail: Option<Vec<u8>>, transfer: Arc<dyn Transfer>) -> Result<Entry, DriveError> {
+        upload_into(&self.drive, f, name, media_type, modified_ms, parent_id, existing_id, thumbnail, transfer)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn upload_into(drive: &Drive, mut f: File, name: String, media_type: String, modified_ms: Option<i64>, parent_id: Option<String>, existing_id: Option<String>, thumbnail: Option<Vec<u8>>, transfer: Arc<dyn Transfer>) -> Result<Entry, DriveError> {
+    let size = f.metadata().map_err(|e| DriveError::Failed { reason: e.to_string() })?.len();
+    let meta = Meta {
+        v: 1,
+        name,
+        kind: Kind::File,
+        media_type: Some(media_type),
+        size: Some(size),
+        modified: modified_ms.map(core::drive::iso_from_unix_millis),
+    };
+    let target = match (existing_id, parent_id) {
+        (Some(file), _) => UploadTarget::NewVersion { file },
+        (None, Some(parent)) => UploadTarget::NewFile { parent },
+        (None, None) => return Err(DriveError::Failed { reason: "upload needs a folder or a file".into() }),
+    };
+    let node = drive.upload(target, meta, size, &mut f, thumbnail.as_deref(), &mut |done| transfer.progress(done as i64, size as i64))?;
+    Ok(entry(drive.open(&node)?))
+}
+
+/// Photo backup while the app is locked: adds files to one folder with the narrow keys of a backup grant (made by
+/// `DriveClient::backup_grant` while unlocked). It can't read the rest of the drive or any mail.
+#[derive(uniffi::Object)]
+pub struct BackupClient {
+    drive: Drive,
+    folder: String,
+}
+
+#[uniffi::export]
+impl BackupClient {
+    #[uniffi::constructor]
+    pub fn new(drive_url: String, mail_url: String, account_id: String, grant: String, tokens: Arc<dyn Tokens>) -> Result<Arc<Self>, DriveError> {
+        let grant: core::drive::BackupGrant = serde_json::from_str(&grant).map_err(|_| DriveError::Failed { reason: "The backup keys are damaged. Open Drive to set them up again.".into() })?;
+        let api = Api::new(&drive_url, &mail_url, Arc::new(TokenBridge(tokens)));
+        Ok(Arc::new(BackupClient { folder: grant.folder.clone(), drive: Drive::for_backup(api, account_id, &grant)? }))
+    }
+
+    pub fn folder_id(&self) -> String {
+        self.folder.clone()
+    }
+
+    /// Uploads an open file into the backup folder (the descriptor is duplicated; the caller closes its own).
+    #[cfg(unix)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn upload_fd(&self, fd: i32, name: String, media_type: String, modified_ms: Option<i64>, thumbnail: Option<Vec<u8>>, transfer: Arc<dyn Transfer>) -> Result<Entry, DriveError> {
+        use std::os::fd::BorrowedFd;
+        if fd < 0 { return Err(DriveError::Failed { reason: "no file to read".into() }) }
+        // SAFETY: the caller keeps `fd` open for this call; we only clone it into a descriptor we own.
+        let owned = unsafe { BorrowedFd::borrow_raw(fd) }.try_clone_to_owned().map_err(|e| DriveError::Failed { reason: e.to_string() })?;
+        upload_into(&self.drive, File::from(owned), name, media_type, modified_ms, Some(self.folder.clone()), None, thumbnail, transfer)
     }
 }

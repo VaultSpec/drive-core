@@ -628,6 +628,21 @@ pub struct LinkInfo {
     pub downloads: u64,
 }
 
+/// What photo backup may use while the app is locked: one folder's key (so it can add files there) and the signing
+/// keys of the address that signs them. Nothing else in the drive, and nothing in Mail, opens with it; there's no
+/// decryption key for mail (X-Wing) in it. The app keeps it in the phone's secure hardware while backup is on.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub struct BackupGrant {
+    pub v: u8,
+    pub folder: String,
+    pub epoch: u32,
+    #[serde(rename = "folderKey")]
+    pub folder_key: String,
+    pub author: String,
+    pub ed25519: String,
+    pub mldsa65: String,
+}
+
 /// Something shared with you.
 #[derive(Clone, Debug)]
 pub struct Incoming {
@@ -748,6 +763,33 @@ impl Drive {
             "wrapped": vsd::wrap_share_key(&mut OsRng, &public.xwing, &key, &share, &entry.id)?,
         })))?;
         Ok(ShareInfo { id: share, node_id: id.into(), address, role: role.into() })
+    }
+
+    /// The narrow key set photo backup runs with (see [`BackupGrant`]).
+    pub fn backup_grant(&self, folder: &str) -> Result<BackupGrant, Error> {
+        let key = self.key_of(folder)?;
+        let epoch = self.node(folder)?.key_epoch;
+        let (author, keys) = self.signer()?;
+        Ok(BackupGrant { v: 1, folder: folder.into(), epoch, folder_key: b64(&key), author, ed25519: b64(&keys.ed25519), mldsa65: b64(&keys.mldsa65) })
+    }
+
+    /// A drive that can only add files to the grant's folder. It holds no drive or Mail key (random ones stand in,
+    /// which open nothing), and the walk up the tree stops at the folder: if the folder's keys change, uploads fail
+    /// until the app makes a new grant.
+    pub fn for_backup(api: Api, account_id: String, grant: &BackupGrant) -> Result<Self, Error> {
+        if grant.v != 1 {
+            return Err(Error::Version);
+        }
+        let k = |s: &str| -> Result<Key, Error> { crate::vsp::unb64(s)?.try_into().map_err(|_| Error::Damaged) };
+        let account = Account { id: account_id, email: grant.author.clone(), addresses: vec![grant.author.clone()] };
+        let d = Drive::new(api, account, random(&mut OsRng), random(&mut OsRng));
+        let folder_key = k(&grant.folder_key)?;
+        d.share_keys.lock().unwrap().insert(grant.folder.clone(), (grant.epoch, folder_key));
+        d.keys.lock().unwrap().insert(grant.folder.clone(), (grant.epoch, folder_key));
+        // Signing only: the X-Wing seed is random, so nothing sealed to the address opens with it
+        let keys = PrivateKeys { xwing: random(&mut OsRng), ed25519: k(&grant.ed25519)?, mldsa65: k(&grant.mldsa65)? };
+        d.address_keys.lock().unwrap().insert("backup".into(), AddressKey { address: grant.author.clone(), keys, active: true });
+        Ok(d)
     }
 
     /// Shared with you: each share's key opened with your address key. Shares made for a key you no longer have, or
