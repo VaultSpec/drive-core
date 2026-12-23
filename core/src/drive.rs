@@ -479,7 +479,7 @@ impl Drive {
     /// Writes the file's current version to `out`, checking the author's signature and every chunk first.
     pub fn download(&self, node: &Node, out: &mut dyn Write, progress: &mut dyn FnMut(u64) -> bool) -> Result<Meta, Error> {
         let mut written = 0u64;
-        let v = self.verified_chunks(node, &mut |_, plain| {
+        let v = self.verified_chunks(node, None, &mut |_, plain| {
             out.write_all(plain).map_err(|e| Error::Io(e.to_string()))?;
             written += plain.len() as u64;
             Ok(progress(written))
@@ -490,12 +490,69 @@ impl Drive {
         Ok(v.meta)
     }
 
+    /// Writes one saved version of the file to `out`, checked like a download (an older version may be under an
+    /// earlier key, opened through the current one). Returns its size.
+    pub fn download_version(&self, node: &Node, revision: &str, out: &mut dyn Write, progress: &mut dyn FnMut(u64) -> bool) -> Result<u64, Error> {
+        let mut written = 0u64;
+        let v = self.verified_chunks(node, Some(revision), &mut |_, plain| {
+            out.write_all(plain).map_err(|e| Error::Io(e.to_string()))?;
+            written += plain.len() as u64;
+            Ok(progress(written))
+        })?;
+        if written != v.manifest.size {
+            return Err(Error::Damaged);
+        }
+        Ok(written)
+    }
+
+    /// A file's saved versions, newest first (the server keeps the newest few; `size` is the encrypted size, since
+    /// each version's own size is sealed inside it).
+    pub fn versions(&self, id: &str) -> Result<Vec<Version>, Error> {
+        #[derive(serde::Deserialize)]
+        struct List {
+            revisions: Vec<Version>,
+        }
+        let List { revisions } = self.api.drive("GET", &format!("/v1/files/{id}/revisions"), None)?;
+        Ok(revisions)
+    }
+
+    /// Makes an older version the current one again (needs edit access).
+    pub fn restore_version(&self, id: &str, revision: &str) -> Result<Node, Error> {
+        #[derive(serde::Deserialize)]
+        struct R {
+            node: Node,
+        }
+        let R { node } = self.api.drive("PUT", &format!("/v1/files/{id}/current"), Some(json!({ "revisionId": revision })))?;
+        self.remember(&node);
+        // The size shown with the name is in the file's own sealed record; bring it in line with the version now
+        // current (its own size is sealed in its manifest, checked against its signature like a download)
+        let r: Revision = self.api.drive("GET", &format!("/v1/revisions/{revision}"), None)?;
+        let ck = vsd::content_key(&self.key_at(id, r.key_epoch)?, id, &r.id);
+        let (manifest, bytes) = vsd::open_manifest(&ck, &r.manifest, id, &r.id)?;
+        if manifest.author != r.author || !self.author_keys(&r.author).iter().any(|p| vsd::verify_revision(p, id, &r.id, &bytes, &r.signature)) {
+            return Err(Error::Unsigned(r.author));
+        }
+        let mut meta = self.open(&node)?.meta;
+        if meta.size == Some(manifest.size) && meta.modified.as_deref() == Some(manifest.created.as_str()) {
+            return Ok(node);
+        }
+        meta.size = Some(manifest.size);
+        meta.modified = Some(manifest.created.clone());
+        self.set_meta(id, &meta)
+    }
+
+    /// Deletes a version that isn't the current one (owner only); its storage is freed.
+    pub fn delete_version(&self, revision: &str) -> Result<(), Error> {
+        let _: Value = self.api.drive("DELETE", &format!("/v1/revisions/{revision}"), None)?;
+        Ok(())
+    }
+
     /// Keeps the current version on this device for offline use: `data` gets the chunks exactly as stored (still
     /// encrypted with the file's content key), `record` what opens them, sealed with the drive key. Both are checked
     /// like a download first (signature, every chunk). Returns the revision kept.
     pub fn save_offline(&self, node: &Node, data: &mut dyn Write, progress: &mut dyn FnMut(u64) -> bool) -> Result<(String, crate::vsp::Envelope), Error> {
         let mut done = 0u64;
-        let v = self.verified_chunks(node, &mut |blob, plain| {
+        let v = self.verified_chunks(node, None, &mut |blob, plain| {
             data.write_all(blob).map_err(|e| Error::Io(e.to_string()))?;
             done += plain.len() as u64;
             Ok(progress(done))
@@ -531,11 +588,18 @@ impl Drive {
         open(&self.drive_key, env, label)
     }
 
-    /// Checks the current version's signature, then hands each chunk (as stored, and decrypted) to `each`.
-    fn verified_chunks(&self, node: &Node, each: &mut dyn FnMut(&[u8], &[u8]) -> Result<bool, Error>) -> Result<Verified, Error> {
+    /// Checks a version's signature (the current one unless `revision` names another), then hands each chunk (as
+    /// stored, and decrypted) to `each`.
+    fn verified_chunks(&self, node: &Node, revision: Option<&str>, each: &mut dyn FnMut(&[u8], &[u8]) -> Result<bool, Error>) -> Result<Verified, Error> {
         let item = self.open(node)?;
-        let rref = node.revision.as_ref().ok_or(Error::Damaged)?;
-        let r: Revision = self.api.drive("GET", &format!("/v1/revisions/{}", rref.id), None)?;
+        let rev = match revision {
+            Some(r) => r.to_string(),
+            None => node.revision.as_ref().ok_or(Error::Damaged)?.id.clone(),
+        };
+        let r: Revision = self.api.drive("GET", &format!("/v1/revisions/{rev}"), None)?;
+        if r.file_id != node.id {
+            return Err(Error::Damaged);
+        }
         let key = self.key_at(&node.id, r.key_epoch)?;
         let ck = vsd::content_key(&key, &node.id, &r.id);
         let (manifest, bytes) = vsd::open_manifest(&ck, &r.manifest, &node.id, &r.id)?;
@@ -617,6 +681,21 @@ impl Drive {
 }
 
 /// A link as the owner sees it.
+/// One saved version of a file.
+#[derive(Clone, Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Version {
+    pub id: String,
+    /// The encrypted size.
+    pub size: u64,
+    pub author: Option<String>,
+    pub committed_at: Option<String>,
+    #[serde(default)]
+    pub current: bool,
+    #[serde(default)]
+    pub key_epoch: u32,
+}
+
 #[derive(Clone, Debug)]
 pub struct LinkInfo {
     pub id: String,

@@ -2,8 +2,8 @@
 //! a [`Session`] that gives the current access token and renews it once when the server says it expired.
 
 use std::io::Read;
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -23,7 +23,31 @@ pub struct Api {
     drive: String,
     mail: String,
     session: Arc<dyn Session>,
+    pool: Arc<Mutex<Pool>>,
+}
+
+/// The HTTP agent and when it was last asked for. Servers (and load balancers in front of them) close a connection
+/// that has sat idle for a while: Fastify after 72 seconds, most balancers after 60. ureq 2 reuses a pooled
+/// connection without knowing that, and retries on a fresh one only for methods that are safe to repeat, so a POST
+/// such as starting an upload fails as if offline. Repeating that POST could start the upload twice; instead, once
+/// the agent has been idle longer than any server keeps a connection, it is replaced, and with it its pool.
+struct Pool {
     agent: ureq::Agent,
+    used: Instant,
+}
+
+/// Well under the shortest idle close above.
+const POOL_IDLE: Duration = Duration::from_secs(30);
+
+fn new_agent() -> ureq::Agent {
+    ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(15))
+        .timeout_read(Duration::from_secs(120))
+        // One idle connection per host: the one kept is always the most recently used, so "idle since the agent was
+        // last used" bounds how long it has sat
+        .max_idle_connections_per_host(1)
+        .user_agent(concat!("vaultspec-drive-core/", env!("CARGO_PKG_VERSION")))
+        .build()
 }
 
 #[derive(Clone, Copy)]
@@ -34,12 +58,18 @@ pub enum Service {
 
 impl Api {
     pub fn new(drive_url: &str, mail_url: &str, session: Arc<dyn Session>) -> Self {
-        let agent = ureq::AgentBuilder::new()
-            .timeout_connect(Duration::from_secs(15))
-            .timeout_read(Duration::from_secs(120))
-            .user_agent(concat!("vaultspec-drive-core/", env!("CARGO_PKG_VERSION")))
-            .build();
-        Api { drive: drive_url.trim_end_matches('/').into(), mail: mail_url.trim_end_matches('/').into(), session, agent }
+        let pool = Arc::new(Mutex::new(Pool { agent: new_agent(), used: Instant::now() }));
+        Api { drive: drive_url.trim_end_matches('/').into(), mail: mail_url.trim_end_matches('/').into(), session, pool }
+    }
+
+    /// The agent for the next request: a new one (with no pooled connections) after a quiet spell.
+    fn agent(&self) -> ureq::Agent {
+        let mut p = self.pool.lock().unwrap_or_else(|e| e.into_inner());
+        if p.used.elapsed() > POOL_IDLE {
+            p.agent = new_agent();
+        }
+        p.used = Instant::now();
+        p.agent.clone()
     }
 
     fn send(&self, service: Service, method: &str, path: &str, body: Option<&Value>, token: &str) -> Result<ureq::Response, ureq::Error> {
@@ -47,7 +77,7 @@ impl Api {
             Service::Drive => &self.drive,
             Service::Mail => &self.mail,
         };
-        let req = self.agent.request(method, &format!("{base}{path}")).set("authorization", &format!("Bearer {token}"));
+        let req = self.agent().request(method, &format!("{base}{path}")).set("authorization", &format!("Bearer {token}"));
         match body {
             Some(b) => req.send_json(b),
             None => req.call(),
@@ -76,11 +106,11 @@ impl Api {
 
     /// A chunk straight to storage, on a signed URL that takes only those bytes.
     pub fn put_blob(&self, url: &str, blob: &[u8]) -> Result<(), Error> {
-        self.agent.put(url).set("content-length", &blob.len().to_string()).send_bytes(blob).map(|_| ()).map_err(http_error)
+        self.agent().put(url).set("content-length", &blob.len().to_string()).send_bytes(blob).map(|_| ()).map_err(http_error)
     }
 
     pub fn get_blob(&self, url: &str, expect: u64) -> Result<Vec<u8>, Error> {
-        let res = self.agent.get(url).call().map_err(http_error)?;
+        let res = self.agent().get(url).call().map_err(http_error)?;
         let mut out = Vec::with_capacity(expect as usize);
         res.into_reader().take(expect + 1).read_to_end(&mut out).map_err(|_| Error::Network("The download stopped.".into()))?;
         Ok(out)

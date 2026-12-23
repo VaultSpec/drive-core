@@ -123,6 +123,17 @@ pub struct OfflineCopy {
     pub record: String,
 }
 
+/// One saved version of a file, newest first.
+#[derive(uniffi::Record, Clone, Debug)]
+pub struct FileVersion {
+    pub id: String,
+    /// The encrypted size (each version's own size is sealed inside it).
+    pub size: i64,
+    pub author: Option<String>,
+    pub committed_at: Option<String>,
+    pub current: bool,
+}
+
 #[derive(uniffi::Record, Clone, Debug)]
 pub struct Share {
     pub id: String,
@@ -279,6 +290,40 @@ impl DriveClient {
             return Err(e.into());
         }
         Ok(entry(item))
+    }
+
+    /// The file's saved versions, newest first.
+    pub fn versions(&self, id: String) -> Result<Vec<FileVersion>, DriveError> {
+        Ok(self.drive.versions(&id)?.into_iter().map(|v| FileVersion { id: v.id, size: v.size as i64, author: v.author, committed_at: v.committed_at, current: v.current }).collect())
+    }
+
+    /// Decrypts one version into `path`, checked like a download (signature, every chunk). Returns its size.
+    pub fn download_version(&self, id: String, revision_id: String, path: String, transfer: Arc<dyn Transfer>) -> Result<i64, DriveError> {
+        let node = self.drive.node_fresh(&id)?;
+        let result = (|| {
+            let mut f = File::create(&path).map_err(|e| core::Error::Io(e.to_string()))?;
+            let n = self.drive.download_version(&node, &revision_id, &mut f, &mut |done| transfer.progress(done as i64, -1))?;
+            f.sync_all().map_err(|e| core::Error::Io(e.to_string()))?;
+            Ok::<u64, core::Error>(n)
+        })();
+        match result {
+            Ok(n) => Ok(n as i64),
+            Err(e) => {
+                let _ = std::fs::remove_file(&path);
+                Err(e.into())
+            }
+        }
+    }
+
+    /// Makes an older version current again.
+    pub fn restore_version(&self, id: String, revision_id: String) -> Result<Entry, DriveError> {
+        let node = self.drive.restore_version(&id, &revision_id)?;
+        Ok(entry(self.drive.open(&node)?))
+    }
+
+    /// Deletes a version that isn't current (owner only).
+    pub fn delete_version(&self, revision_id: String) -> Result<(), DriveError> {
+        Ok(self.drive.delete_version(&revision_id)?)
     }
 
     pub fn thumbnail(&self, id: String) -> Result<Option<Vec<u8>>, DriveError> {
