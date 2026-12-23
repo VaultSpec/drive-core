@@ -25,7 +25,7 @@ fn drive() -> Arc<Drive> {
     let s: serde_json::Value = serde_json::from_str(&fs::read_to_string(std::env::var("VSD_LIVE").unwrap()).unwrap()).unwrap();
     let key = |n: &str| key_from(&unb64(s[n].as_str().unwrap()).unwrap()).unwrap();
     let api = Api::new("http://localhost:8098", "http://localhost:8097", Arc::new(Fixed(s["token"].as_str().unwrap().into())));
-    let account = Account { id: s["account"]["id"].as_str().unwrap().into(), email: s["account"]["addresses"][0]["address"].as_str().unwrap().into() };
+    let account = Account { id: s["account"]["id"].as_str().unwrap().into(), email: s["account"]["addresses"][0]["address"].as_str().unwrap().into(), addresses: vec![s["account"]["addresses"][0]["address"].as_str().unwrap().into()] };
     let d = Drive::new(api, account, key("driveKey"), key("mailKey"));
     d.start().unwrap();
     Arc::new(d)
@@ -111,7 +111,7 @@ fn two_devices_stay_the_same() {
     // 6. A photo the phone uploaded (straight through the Drive API) appears on both
     let photo = vec![42u8; 300_000];
     let meta = Meta { v: 1, name: "IMG_0001.jpg".into(), kind: Kind::File, media_type: Some("image/jpeg".into()), size: Some(photo.len() as u64), modified: Some("2026-12-23T08:15:00.000Z".into()) };
-    d.upload(UploadTarget::NewFile { parent: folder.clone() }, meta, photo.len() as u64, &mut Cursor::new(&photo), None, &mut |_| {}).unwrap();
+    d.upload(UploadTarget::NewFile { parent: folder.clone() }, meta, photo.len() as u64, &mut Cursor::new(&photo), None, &mut |_| true).unwrap();
     assert_eq!(a.run(&mut ()).unwrap().downloaded, vec!["IMG_0001.jpg"]);
     assert_eq!(read(&a_dir, "IMG_0001.jpg").unwrap(), photo);
     let t = fs::metadata(a_dir.join("IMG_0001.jpg")).unwrap().modified().unwrap();

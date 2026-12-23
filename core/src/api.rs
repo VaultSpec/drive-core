@@ -136,6 +136,14 @@ pub struct Node {
     pub revision: Option<RevisionRef>,
 }
 
+pub fn node_to_json(n: &Node) -> String {
+    serde_json::to_string(n).expect("a node serialises")
+}
+
+pub fn node_from_json(s: &str) -> Result<Node, Error> {
+    serde_json::from_str(s).map_err(|_| Error::Encoding)
+}
+
 impl Node {
     pub fn is_folder(&self) -> bool {
         self.kind == "folder"

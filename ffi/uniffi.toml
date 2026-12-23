@@ -1,0 +1,7 @@
+[bindings.kotlin]
+package_name = "me.vaultspec.drive.core"
+cdylib_name = "vaultspec_drive_ffi"
+
+[bindings.swift]
+module_name = "VaultSpecDriveCore"
+ffi_module_name = "VaultSpecDriveCoreFFI"

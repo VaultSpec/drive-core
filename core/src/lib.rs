@@ -30,6 +30,8 @@ pub enum Error {
     NotStarted,
     #[error("{0}")]
     Setup(String),
+    #[error("cancelled")]
+    Cancelled,
     #[error("This version isn't signed by {0}. It wasn't opened.")]
     Unsigned(String),
 }

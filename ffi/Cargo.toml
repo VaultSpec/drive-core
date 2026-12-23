@@ -1,0 +1,25 @@
+[package]
+name = "vaultspec-drive-ffi"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+description = "Kotlin and Swift bindings (UniFFI) for the VaultSpec Drive core"
+license = "GPL-3.0-only"
+publish = false
+
+[lib]
+name = "vaultspec_drive_ffi"
+crate-type = ["lib", "cdylib", "staticlib"]
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "src/bin/uniffi-bindgen.rs"
+required-features = ["bindgen"]
+
+[features]
+bindgen = ["uniffi/cli"]
+
+[dependencies]
+vaultspec-drive-core = { path = "../core" }
+uniffi = "0.29"
+thiserror = "2"

@@ -19,6 +19,8 @@ pub struct Account {
     pub id: String,
     /// The address that signs what this device writes (the account's main address).
     pub email: String,
+    /// Every active address, the main one first.
+    pub addresses: Vec<String>,
 }
 
 struct AddressKey {
@@ -143,8 +145,29 @@ impl Drive {
                 .map_err(|_| Error::Encoding)?;
             map.insert(k.id, AddressKey { address: k.address, keys: PrivateKeys::from_json(&json)?, active: k.active });
         }
-        if !map.values().any(|k| k.active) {
-            return Err(Error::Setup("Open VaultSpec Mail or Drive on the web once to finish setting up this account.".into()));
+        drop(map);
+        self.ensure_address_keys()
+    }
+
+    /// The same as Mail and the web do the first time: every address gets keys, published with their own signature.
+    fn ensure_address_keys(&self) -> Result<(), Error> {
+        for address in self.account.addresses.clone() {
+            if self.address_keys.lock().unwrap().values().any(|k| k.active && k.address == address) {
+                continue;
+            }
+            let keys = PrivateKeys { xwing: random(&mut OsRng), ed25519: random(&mut OsRng), mldsa65: random(&mut OsRng) };
+            let public = keys.public();
+            let sealed = seal(&mut OsRng, &self.mail_key, &serde_json::to_vec(&keys.to_json()).unwrap(), &address_private_keys_label(&address));
+            #[derive(serde::Deserialize)]
+            struct Made {
+                id: String,
+            }
+            let Made { id } = self.api.mail("PUT", &format!("/v1/addresses/{}/key", urlencode(&address)), Some(json!({
+                "publicKeys": public.to_json(),
+                "signature": keys.sign(&address_key_message(&address, &public)),
+                "privateKeys": sealed,
+            })))?;
+            self.address_keys.lock().unwrap().insert(id, AddressKey { address, keys, active: true });
         }
         Ok(())
     }
@@ -299,6 +322,31 @@ impl Drive {
         Ok(node)
     }
 
+    /// The node as the server has it now (and remembered for its keys).
+    pub fn node_fresh(&self, id: &str) -> Result<Node, Error> {
+        self.forget_node_only(id);
+        self.node(id)
+    }
+
+    pub fn trash_list(&self) -> Result<Vec<Item>, Error> {
+        #[derive(serde::Deserialize)]
+        struct List {
+            nodes: Vec<Node>,
+        }
+        let List { nodes } = self.api.drive("GET", "/v1/trash", None)?;
+        nodes.iter().map(|n| self.open(n)).collect()
+    }
+
+    pub fn restore(&self, id: &str) -> Result<Node, Error> {
+        #[derive(serde::Deserialize)]
+        struct One {
+            node: Node,
+        }
+        let One { node } = self.api.drive("POST", &format!("/v1/nodes/{id}/restore"), Some(json!({})))?;
+        self.remember(&node);
+        Ok(node)
+    }
+
     pub fn trash(&self, id: &str) -> Result<Node, Error> {
         #[derive(serde::Deserialize)]
         struct One {
@@ -313,7 +361,7 @@ impl Drive {
 
     /// Uploads `size` bytes from `reader`, one 4 MiB chunk in memory at a time: a new file in `parent`, or (with
     /// `existing`) a new version of that file. `progress` gets the bytes sent so far.
-    pub fn upload(&self, target: UploadTarget, meta: Meta, size: u64, reader: &mut dyn Read, thumbnail: Option<&[u8]>, progress: &mut dyn FnMut(u64)) -> Result<Node, Error> {
+    pub fn upload(&self, target: UploadTarget, meta: Meta, size: u64, reader: &mut dyn Read, thumbnail: Option<&[u8]>, progress: &mut dyn FnMut(u64) -> bool) -> Result<Node, Error> {
         let (signer_address, signer_keys) = self.signer()?;
         let rev = new_id();
         let count = vsd::chunk_count(size);
@@ -380,7 +428,7 @@ impl Drive {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn send_chunks(&self, rev: &str, file: &str, file_key: &Key, size: u64, count: usize, reader: &mut dyn Read, progress: &mut dyn FnMut(u64)) -> Result<Vec<(u64, String)>, Error> {
+    fn send_chunks(&self, rev: &str, file: &str, file_key: &Key, size: u64, count: usize, reader: &mut dyn Read, progress: &mut dyn FnMut(u64) -> bool) -> Result<Vec<(u64, String)>, Error> {
         let ck = vsd::content_key(file_key, file, rev);
         let mut hashes = Vec::with_capacity(count);
         let mut buf = vec![0u8; CHUNK_SIZE];
@@ -408,14 +456,16 @@ impl Drive {
                 }
             }
             sent += want as u64;
-            progress(sent);
+            if !progress(sent) {
+                return Err(Error::Cancelled);
+            }
             hashes.push((blob.len() as u64, hash));
         }
         Ok(hashes)
     }
 
     /// Writes the file's current version to `out`, checking the author's signature and every chunk first.
-    pub fn download(&self, node: &Node, out: &mut dyn Write, progress: &mut dyn FnMut(u64)) -> Result<Meta, Error> {
+    pub fn download(&self, node: &Node, out: &mut dyn Write, progress: &mut dyn FnMut(u64) -> bool) -> Result<Meta, Error> {
         let item = self.open(node)?;
         let rref = node.revision.as_ref().ok_or(Error::Damaged)?;
         let r: Revision = self.api.drive("GET", &format!("/v1/revisions/{}", rref.id), None)?;
@@ -445,7 +495,9 @@ impl Drive {
                 let plain = vsd::open_chunk(&ck, &manifest, &blob, &node.id, &r.id, u.index)?;
                 out.write_all(&plain).map_err(|e| Error::Io(e.to_string()))?;
                 written += plain.len() as u64;
-                progress(written);
+                if !progress(written) {
+                    return Err(Error::Cancelled);
+                }
             }
         }
         if written != manifest.size {
@@ -500,6 +552,118 @@ impl Drive {
 
     pub fn fingerprint(&self) -> String {
         b64(&crate::vsp::sha256(&self.drive_key)[..8])
+    }
+}
+
+/// A link as the owner sees it.
+#[derive(Clone, Debug)]
+pub struct LinkInfo {
+    pub id: String,
+    pub node_id: String,
+    pub url: String,
+    pub password: bool,
+    pub expires_at: Option<String>,
+    pub max_downloads: Option<u64>,
+    pub downloads: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct ShareInfo {
+    pub id: String,
+    pub node_id: String,
+    pub address: String,
+    pub role: String,
+}
+
+impl Drive {
+    /// What this account has shared, with people and by link (links with their URL, opened from the owner's copy).
+    pub fn sharing(&self, origin: &str) -> Result<(Vec<ShareInfo>, Vec<LinkInfo>), Error> {
+        let v: Value = self.api.drive("GET", "/v1/sharing", None)?;
+        let root_key = self.key_of(&self.root_id()?)?;
+        let shares = v["shares"].as_array().cloned().unwrap_or_default().iter().map(|s| ShareInfo {
+            id: s["id"].as_str().unwrap_or_default().into(),
+            node_id: s["nodeId"].as_str().unwrap_or_default().into(),
+            address: s["address"].as_str().unwrap_or_default().into(),
+            role: s["role"].as_str().unwrap_or("view").into(),
+        }).collect();
+        let mut links = Vec::new();
+        for l in v["links"].as_array().cloned().unwrap_or_default() {
+            let id = l["id"].as_str().unwrap_or_default().to_string();
+            let Ok(record) = serde_json::from_value::<crate::vsp::Envelope>(l["ownerRecord"].clone()) else { continue };
+            let Ok((secret, _)) = vsd::open_link_owner(&root_key, &record, &id) else { continue };
+            links.push(LinkInfo {
+                url: vsd::link_url(origin, &id, &secret),
+                node_id: l["nodeId"].as_str().unwrap_or_default().into(),
+                password: l["password"].as_bool().unwrap_or(false),
+                expires_at: l["expiresAt"].as_str().map(String::from),
+                max_downloads: l["maxDownloads"].as_u64(),
+                downloads: l["downloads"].as_u64().unwrap_or(0),
+                id,
+            });
+        }
+        Ok((shares, links))
+    }
+
+    /// A public link: its secret goes only in the URL's #fragment. With a password, Argon2id (64 MiB) runs here.
+    pub fn create_link(&self, origin: &str, id: &str, password: Option<&str>, expires_at: Option<&str>, max_downloads: Option<u64>) -> Result<String, Error> {
+        let node_key = self.key_of(id)?;
+        let epoch = self.node(id)?.key_epoch;
+        let root_key = self.key_of(&self.root_id()?)?;
+        let (link, secret): (String, Key) = (new_id(), random(&mut OsRng));
+        let salt: Option<[u8; 16]> = password.map(|_| random(&mut OsRng));
+        let pk = match (password, salt) {
+            (Some(p), Some(s)) => Some(vsd::link_password_key(p, &s, vsd::LINK_KDF)?),
+            _ => None,
+        };
+        let key = vsd::link_key(&secret, &link, pk.as_ref());
+        let mut body = json!({
+            "id": link, "nodeId": id, "keyEpoch": epoch,
+            "nodeKey": vsd::seal_link_node_key(&mut OsRng, &key, &node_key, &link, id),
+            "ownerRecord": vsd::seal_link_owner(&mut OsRng, &root_key, &secret, &key, &link),
+        });
+        if let Some(s) = salt { body["salt"] = json!(b64(&s)); }
+        if let Some(e) = expires_at { body["expiresAt"] = json!(e); }
+        if let Some(m) = max_downloads { body["maxDownloads"] = json!(m); }
+        let _: Value = self.api.drive("POST", "/v1/links", Some(body))?;
+        Ok(vsd::link_url(origin, &link, &secret))
+    }
+
+    pub fn remove_link(&self, link: &str) -> Result<(), Error> {
+        let _: Value = self.api.drive("DELETE", &format!("/v1/links/{link}"), None)?;
+        Ok(())
+    }
+
+    /// Shares with a VaultSpec address: its published key is checked against its own signature first.
+    pub fn share_with(&self, id: &str, address: &str, role: &str) -> Result<ShareInfo, Error> {
+        let address = address.trim().to_lowercase();
+        if self.account.addresses.iter().any(|a| a.to_lowercase() == address) {
+            return Err(Error::Setup("That’s one of your own addresses.".into()));
+        }
+        let entry: DirectoryEntry = match self.api.mail("GET", &format!("/v1/directory?address={}", urlencode(&address)), None) {
+            Ok(e) => e,
+            Err(Error::Http { status: 404, .. }) => return Err(Error::Setup(format!("{address} doesn’t have a VaultSpec address key yet. Make a link instead."))),
+            Err(e) => return Err(e),
+        };
+        let public = PublicKeys::from_json(&entry.public_keys)?;
+        if !public.verify(&address_key_message(&address, &public), &entry.signature) {
+            return Err(Error::Setup(format!("{address}’s published key isn’t signed properly, so it wasn’t used.")));
+        }
+        let key = self.key_of(id)?;
+        let epoch = self.node(id)?.key_epoch;
+        let share = new_id();
+        let _: Value = self.api.drive("POST", "/v1/shares", Some(json!({
+            "id": share, "nodeId": id, "keyEpoch": epoch, "address": address, "from": self.account.email.to_lowercase(), "role": role,
+            "wrapped": vsd::wrap_share_key(&mut OsRng, &public.xwing, &key, &share, &entry.id)?,
+        })))?;
+        Ok(ShareInfo { id: share, node_id: id.into(), address, role: role.into() })
+    }
+
+    /// A folder by name inside `parent`, made if there isn't one (photo backup's "Camera uploads").
+    pub fn folder_named(&self, parent: &str, name: &str) -> Result<Item, Error> {
+        if let Some(found) = self.children(parent)?.into_iter().find(|i| i.meta.kind == Kind::Folder && i.meta.name == name) {
+            return Ok(found);
+        }
+        self.create_folder(parent, name)
     }
 }
 

@@ -601,7 +601,7 @@ impl Sync {
             Some(id) => UploadTarget::NewVersion { file: id.into() },
             None => UploadTarget::NewFile { parent: self.folder_id(parent_of(path))? },
         };
-        let node = self.drive.upload(target, meta, size, &mut f, None, &mut |done| progress.file(path, done, size))?;
+        let node = self.drive.upload(target, meta, size, &mut f, None, &mut |done| { progress.file(path, done, size); true })?;
         // Changed again while it was being sent: the next pass sends the newer copy
         let after = fs::metadata(&l.disk).map(|m| mtime_ms(&m)).unwrap_or(mtime);
         self.set_base(path, &Base { node: node.id, kind: K::File, rev: node.revision.map(|r| r.id), size, mtime: if after == mtime { mtime } else { -1 } })?;
@@ -626,7 +626,7 @@ impl Sync {
         let result = (|| {
             let mut f = fs::File::create(&tmp).map_err(io)?;
             let total = r.size;
-            let meta = self.drive.download(&r.node, &mut f, &mut |done| progress.file(path, done, total))?;
+            let meta = self.drive.download(&r.node, &mut f, &mut |done| { progress.file(path, done, total); true })?;
             f.sync_all().map_err(io)?;
             drop(f);
             if let Some(ms) = meta.modified.as_deref().and_then(parse_iso_ms) {

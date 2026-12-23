@@ -210,6 +210,10 @@ impl PrivateKeys {
         Ok(PrivateKeys { xwing: k(&j.xwing)?, ed25519: k(&j.ed25519)?, mldsa65: k(&j.mldsa65)? })
     }
 
+    pub fn to_json(&self) -> KeysJson {
+        KeysJson { v: VERSION, xwing: b64(&self.xwing), ed25519: b64(&self.ed25519), mldsa65: b64(&self.mldsa65) }
+    }
+
     pub fn public(&self) -> PublicKeys {
         use ml_dsa::signature::Keypair;
         PublicKeys {

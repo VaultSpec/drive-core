@@ -21,7 +21,7 @@ fn drive() -> Drive {
     let s: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
     let key = |n: &str| key_from(&unb64(s[n].as_str().unwrap()).unwrap()).unwrap();
     let api = Api::new("http://localhost:8098", "http://localhost:8097", Arc::new(Fixed(s["token"].as_str().unwrap().into())));
-    let account = Account { id: s["account"]["id"].as_str().unwrap().into(), email: s["account"]["addresses"][0]["address"].as_str().unwrap().into() };
+    let account = Account { id: s["account"]["id"].as_str().unwrap().into(), email: s["account"]["addresses"][0]["address"].as_str().unwrap().into(), addresses: vec![s["account"]["addresses"][0]["address"].as_str().unwrap().into()] };
     Drive::new(api, account, key("driveKey"), key("mailKey"))
 }
 
@@ -39,23 +39,23 @@ fn reads_and_writes_what_the_web_wrote() {
     let data: Vec<u8> = (0..9_000_000u32).map(|i| (i.wrapping_mul(2654435761) >> 13) as u8).collect();
     let meta = Meta { v: 1, name: "big.bin".into(), kind: Kind::File, media_type: Some("application/octet-stream".into()), size: Some(data.len() as u64), modified: Some("2026-12-23T12:00:00.000Z".into()) };
     let mut last = 0;
-    let node = d.upload(UploadTarget::NewFile { parent: folder.node.id.clone() }, meta.clone(), data.len() as u64, &mut Cursor::new(&data), Some(b"not really a png"), &mut |n| last = n).unwrap();
+    let node = d.upload(UploadTarget::NewFile { parent: folder.node.id.clone() }, meta.clone(), data.len() as u64, &mut Cursor::new(&data), Some(b"not really a png"), &mut |n| { last = n; true }).unwrap();
     assert_eq!(last, data.len() as u64);
     assert_eq!(node.revision.as_ref().unwrap().chunk_count, 3);
     let mut back = Vec::new();
-    assert_eq!(d.download(&node, &mut back, &mut |_| {}).unwrap().name, "big.bin");
+    assert_eq!(d.download(&node, &mut back, &mut |_| true).unwrap().name, "big.bin");
     assert!(back == data, "same bytes back");
     assert_eq!(d.thumbnail(&node).unwrap().unwrap(), b"not really a png");
 
     // A new version, then rename and move
     let v2 = b"second version".to_vec();
-    let node = d.upload(UploadTarget::NewVersion { file: node.id.clone() }, Meta { size: Some(v2.len() as u64), ..meta.clone() }, v2.len() as u64, &mut Cursor::new(&v2), None, &mut |_| {}).unwrap();
+    let node = d.upload(UploadTarget::NewVersion { file: node.id.clone() }, Meta { size: Some(v2.len() as u64), ..meta.clone() }, v2.len() as u64, &mut Cursor::new(&v2), None, &mut |_| true).unwrap();
     let mut back = Vec::new();
-    d.download(&node, &mut back, &mut |_| {}).unwrap();
+    d.download(&node, &mut back, &mut |_| true).unwrap();
     assert_eq!(back, v2);
     let renamed = d.rename(&node.id, "renamed.txt").unwrap();
     assert_eq!(d.open(&renamed).unwrap().meta.size, Some(v2.len() as u64), "a rename keeps the new version's size");
-    let small = d.upload(UploadTarget::NewFile { parent: folder.node.id.clone() }, Meta { v: 1, name: "hello.txt".into(), kind: Kind::File, media_type: Some("text/plain".into()), size: Some(5), modified: None }, 5, &mut Cursor::new(b"hello"), None, &mut |_| {}).unwrap();
+    let small = d.upload(UploadTarget::NewFile { parent: folder.node.id.clone() }, Meta { v: 1, name: "hello.txt".into(), kind: Kind::File, media_type: Some("text/plain".into()), size: Some(5), modified: None }, 5, &mut Cursor::new(b"hello"), None, &mut |_| true).unwrap();
     let moved = d.move_to(&small.id, &root.id).unwrap();
     assert_eq!(moved.parent_id.as_deref(), Some(root.id.as_str()));
     d.drive_reset_cache_for_test();

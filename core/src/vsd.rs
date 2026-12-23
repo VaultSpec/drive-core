@@ -295,6 +295,18 @@ pub fn parse_link_url(text: &str) -> Result<(String, Key), Error> {
     Ok((id.into(), key_from(&unb64(u.fragment().unwrap_or(""))?).map_err(|_| Error::Encoding)?))
 }
 
+/// For the owner: the link's secret and key, sealed with the root folder key, so the link can be copied again.
+pub fn seal_link_owner(rng: &mut (impl RngCore + CryptoRng), root_key: &Key, secret: &Key, key: &Key, link: &str) -> Envelope {
+    seal(rng, root_key, &[secret.as_slice(), key].concat(), &aad::link_owner(link))
+}
+pub fn open_link_owner(root_key: &Key, env: &Envelope, link: &str) -> Result<(Key, Key), Error> {
+    let b = open(root_key, env, &aad::link_owner(link))?;
+    if b.len() != 64 {
+        return Err(Error::Damaged);
+    }
+    Ok((key_from(&b[..32])?, key_from(&b[32..])?))
+}
+
 // ─── New keys after removing someone ─────────────────────────────────────────
 
 pub fn seal_prior_key(rng: &mut (impl RngCore + CryptoRng), new_key: &Key, old_key: &Key, node: &str, epoch: u32) -> Envelope {
