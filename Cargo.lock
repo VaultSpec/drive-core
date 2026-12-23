@@ -1746,6 +1746,7 @@ dependencies = [
 name = "vaultspec-drive-ffi"
 version = "0.1.0"
 dependencies = [
+ "serde_json",
  "thiserror",
  "uniffi",
  "vaultspec-drive-core",

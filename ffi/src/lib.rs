@@ -107,6 +107,22 @@ pub struct Link {
     pub downloads: i64,
 }
 
+/// Something shared with you, with what you may do (`view` or `edit`).
+#[derive(uniffi::Record, Clone, Debug)]
+pub struct SharedEntry {
+    pub share_id: String,
+    pub from: String,
+    pub role: String,
+    pub entry: Entry,
+}
+
+/// An offline copy: the version kept, and the sealed record that opens it (store it with the copy).
+#[derive(uniffi::Record, Clone, Debug)]
+pub struct OfflineCopy {
+    pub revision_id: String,
+    pub record: String,
+}
+
 #[derive(uniffi::Record, Clone, Debug)]
 pub struct Share {
     pub id: String,
@@ -293,6 +309,63 @@ impl DriveClient {
     pub fn share_with(&self, id: String, address: String, role: String) -> Result<Share, DriveError> {
         let s = self.drive.share_with(&id, &address, &role)?;
         Ok(Share { id: s.id, node_id: s.node_id, address: s.address, role: s.role })
+    }
+
+    /// One item as the server has it now.
+    pub fn entry(&self, id: String) -> Result<Entry, DriveError> {
+        let node = self.drive.node_fresh(&id)?;
+        Ok(entry(self.drive.open(&node)?))
+    }
+
+    /// Shared with you, newest first; their folders open with `children` like your own.
+    pub fn shared_with_me(&self) -> Result<Vec<SharedEntry>, DriveError> {
+        Ok(self.drive.shared_with_me()?.into_iter().map(|(s, item)| SharedEntry { share_id: s.id, from: s.from, role: s.role, entry: entry(item) }).collect())
+    }
+
+    pub fn leave_share(&self, share_id: String) -> Result<(), DriveError> {
+        Ok(self.drive.leave_share(&share_id)?)
+    }
+
+    /// Keeps the current version at `data_path`, still encrypted (checked like a download first). A failed copy is
+    /// removed.
+    pub fn save_offline(&self, id: String, data_path: String, transfer: Arc<dyn Transfer>) -> Result<OfflineCopy, DriveError> {
+        let node = self.drive.node_fresh(&id)?;
+        let total = node.revision.as_ref().map(|r| r.size).unwrap_or(0);
+        let result = (|| {
+            let mut f = std::io::BufWriter::new(File::create(&data_path).map_err(|e| core::Error::Io(e.to_string()))?);
+            let (rev, record) = self.drive.save_offline(&node, &mut f, &mut |done| transfer.progress(done as i64, total as i64))?;
+            let f = f.into_inner().map_err(|e| core::Error::Io(e.to_string()))?;
+            f.sync_all().map_err(|e| core::Error::Io(e.to_string()))?;
+            Ok::<_, core::Error>(OfflineCopy { revision_id: rev, record: serde_json::to_string(&record).expect("envelope serialises") })
+        })();
+        if result.is_err() {
+            let _ = std::fs::remove_file(&data_path);
+        }
+        Ok(result?)
+    }
+
+    /// Decrypts an offline copy into `out_path`, without the server.
+    pub fn open_offline(&self, id: String, revision_id: String, record: String, data_path: String, out_path: String) -> Result<(), DriveError> {
+        let record = serde_json::from_str(&record).map_err(|_| DriveError::Failed { reason: "The offline copy is damaged.".into() })?;
+        let result = (|| {
+            let mut data = std::io::BufReader::new(File::open(&data_path).map_err(|e| core::Error::Io(e.to_string()))?);
+            let mut out = File::create(&out_path).map_err(|e| core::Error::Io(e.to_string()))?;
+            self.drive.open_offline(&id, &revision_id, &record, &mut data, &mut out)
+        })();
+        if result.is_err() {
+            let _ = std::fs::remove_file(&out_path);
+        }
+        result.map(|_| ()).map_err(Into::into)
+    }
+
+    /// Seals a small record for this device with the drive key (`name` keeps records apart).
+    pub fn seal_record(&self, name: String, data: Vec<u8>) -> String {
+        serde_json::to_string(&self.drive.seal_local(&data, &format!("vsd:v1:device:{name}"))).expect("envelope serialises")
+    }
+
+    pub fn open_record(&self, name: String, sealed: String) -> Result<Vec<u8>, DriveError> {
+        let env = serde_json::from_str(&sealed).map_err(|_| DriveError::Failed { reason: "damaged record".into() })?;
+        Ok(self.drive.open_local(&env, &format!("vsd:v1:device:{name}"))?)
     }
 }
 

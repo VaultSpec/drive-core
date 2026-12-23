@@ -23,3 +23,4 @@ bindgen = ["uniffi/cli"]
 vaultspec-drive-core = { path = "../core" }
 uniffi = "0.29"
 thiserror = "2"
+serde_json = "1"

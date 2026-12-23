@@ -41,6 +41,9 @@ pub struct Drive {
     /// Nodes seen so far: what keys are opened from.
     nodes: Mutex<HashMap<String, Node>>,
     directory: Mutex<HashMap<String, Vec<PublicKeys>>>,
+    /// Keys of things shared with you, opened from the share with your address key: the top of each share, where
+    /// the walk up the tree stops (its parent is someone else's).
+    share_keys: Mutex<HashMap<String, (u32, Key)>>,
 }
 
 /// A node with its name and details opened.
@@ -101,6 +104,7 @@ impl Drive {
             keys: Mutex::new(HashMap::new()),
             nodes: Mutex::new(HashMap::new()),
             directory: Mutex::new(HashMap::new()),
+            share_keys: Mutex::new(HashMap::new()),
         }
     }
 
@@ -234,6 +238,14 @@ impl Drive {
             return Ok(*k);
         }
         let n = self.node(id)?;
+        if let Some((epoch, k)) = self.share_keys.lock().unwrap().get(id).copied() {
+            if epoch == n.key_epoch {
+                self.keys.lock().unwrap().insert(n.id.clone(), (epoch, k));
+                return Ok(k);
+            }
+            // The owner gave it new keys: the share has to be opened again (shared_with_me)
+            return Err(Error::Setup("Its keys were changed. Refresh Shared with me.".into()));
+        }
         let parent = n.parent_id.clone().ok_or(Error::Damaged)?;
         let parent_key = self.key_of(&parent)?;
         let key = vsd::open_node_key(&parent_key, n.node_key.as_ref().ok_or(Error::Damaged)?, &n.id, &parent)?;
@@ -466,6 +478,61 @@ impl Drive {
 
     /// Writes the file's current version to `out`, checking the author's signature and every chunk first.
     pub fn download(&self, node: &Node, out: &mut dyn Write, progress: &mut dyn FnMut(u64) -> bool) -> Result<Meta, Error> {
+        let mut written = 0u64;
+        let v = self.verified_chunks(node, &mut |_, plain| {
+            out.write_all(plain).map_err(|e| Error::Io(e.to_string()))?;
+            written += plain.len() as u64;
+            Ok(progress(written))
+        })?;
+        if written != v.manifest.size {
+            return Err(Error::Damaged);
+        }
+        Ok(v.meta)
+    }
+
+    /// Keeps the current version on this device for offline use: `data` gets the chunks exactly as stored (still
+    /// encrypted with the file's content key), `record` what opens them, sealed with the drive key. Both are checked
+    /// like a download first (signature, every chunk). Returns the revision kept.
+    pub fn save_offline(&self, node: &Node, data: &mut dyn Write, progress: &mut dyn FnMut(u64) -> bool) -> Result<(String, crate::vsp::Envelope), Error> {
+        let mut done = 0u64;
+        let v = self.verified_chunks(node, &mut |blob, plain| {
+            data.write_all(blob).map_err(|e| Error::Io(e.to_string()))?;
+            done += plain.len() as u64;
+            Ok(progress(done))
+        })?;
+        let record = OfflineRecord { v: 1, file: node.id.clone(), rev: v.rev.clone(), content_key: b64(&v.content_key), manifest: v.manifest };
+        let sealed = self.seal_local(&serde_json::to_vec(&record).expect("record serialises"), &offline_label(&node.id, &v.rev));
+        Ok((v.rev, sealed))
+    }
+
+    /// Decrypts an offline copy made by `save_offline` into `out`, with no server involved.
+    pub fn open_offline(&self, file: &str, rev: &str, record: &crate::vsp::Envelope, data: &mut dyn Read, out: &mut dyn Write) -> Result<u64, Error> {
+        let r: OfflineRecord = serde_json::from_slice(&open(&self.drive_key, record, &offline_label(file, rev))?).map_err(|_| Error::Encoding)?;
+        if r.file != file || r.rev != rev {
+            return Err(Error::Damaged);
+        }
+        let ck: Key = crate::vsp::unb64(&r.content_key)?.try_into().map_err(|_| Error::Damaged)?;
+        let mut written = 0u64;
+        for (i, c) in r.manifest.chunks.iter().enumerate() {
+            let mut blob = vec![0u8; c.size as usize];
+            data.read_exact(&mut blob).map_err(|_| Error::Damaged)?;
+            let plain = vsd::open_chunk(&ck, &r.manifest, &blob, file, rev, i)?;
+            out.write_all(&plain).map_err(|e| Error::Io(e.to_string()))?;
+            written += plain.len() as u64;
+        }
+        if written != r.manifest.size {
+            return Err(Error::Damaged);
+        }
+        Ok(written)
+    }
+
+    /// Seals and opens small records with the drive key (the offline list of names, the sync engine's state).
+    pub fn open_local(&self, env: &crate::vsp::Envelope, label: &str) -> Result<Vec<u8>, Error> {
+        open(&self.drive_key, env, label)
+    }
+
+    /// Checks the current version's signature, then hands each chunk (as stored, and decrypted) to `each`.
+    fn verified_chunks(&self, node: &Node, each: &mut dyn FnMut(&[u8], &[u8]) -> Result<bool, Error>) -> Result<Verified, Error> {
         let item = self.open(node)?;
         let rref = node.revision.as_ref().ok_or(Error::Damaged)?;
         let r: Revision = self.api.drive("GET", &format!("/v1/revisions/{}", rref.id), None)?;
@@ -485,7 +552,6 @@ impl Drive {
             urls: Vec<Url>,
         }
         let n = manifest.chunks.len();
-        let mut written = 0u64;
         for from in (0..n).step_by(16) {
             let indices: Vec<usize> = (from..(from + 16).min(n)).collect();
             let Urls { mut urls } = self.api.drive("POST", &format!("/v1/revisions/{}/urls", r.id), Some(json!({ "indices": indices })))?;
@@ -493,17 +559,12 @@ impl Drive {
             for u in urls {
                 let blob = self.api.get_blob(&u.url, manifest.chunks[u.index].size)?;
                 let plain = vsd::open_chunk(&ck, &manifest, &blob, &node.id, &r.id, u.index)?;
-                out.write_all(&plain).map_err(|e| Error::Io(e.to_string()))?;
-                written += plain.len() as u64;
-                if !progress(written) {
+                if !each(&blob, &plain)? {
                     return Err(Error::Cancelled);
                 }
             }
         }
-        if written != manifest.size {
-            return Err(Error::Damaged);
-        }
-        Ok(item.meta)
+        Ok(Verified { meta: item.meta, rev: r.id, content_key: ck, manifest })
     }
 
     pub fn thumbnail(&self, node: &Node) -> Result<Option<Vec<u8>>, Error> {
@@ -565,6 +626,37 @@ pub struct LinkInfo {
     pub expires_at: Option<String>,
     pub max_downloads: Option<u64>,
     pub downloads: u64,
+}
+
+/// Something shared with you.
+#[derive(Clone, Debug)]
+pub struct Incoming {
+    pub id: String,
+    pub node_id: String,
+    pub from: String,
+    pub role: String,
+}
+
+struct Verified {
+    meta: Meta,
+    rev: String,
+    content_key: Key,
+    manifest: vsd::Manifest,
+}
+
+/// What opens an offline copy: the version's content key and its chunk list, sealed with the drive key.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct OfflineRecord {
+    v: u8,
+    file: String,
+    rev: String,
+    #[serde(rename = "contentKey")]
+    content_key: String,
+    manifest: vsd::Manifest,
+}
+
+fn offline_label(file: &str, rev: &str) -> String {
+    format!("vsd:v1:offline:{file}:{rev}")
 }
 
 #[derive(Clone, Debug)]
@@ -656,6 +748,45 @@ impl Drive {
             "wrapped": vsd::wrap_share_key(&mut OsRng, &public.xwing, &key, &share, &entry.id)?,
         })))?;
         Ok(ShareInfo { id: share, node_id: id.into(), address, role: role.into() })
+    }
+
+    /// Shared with you: each share's key opened with your address key. Shares made for a key you no longer have, or
+    /// that don't open, are left out.
+    pub fn shared_with_me(&self) -> Result<Vec<(Incoming, Item)>, Error> {
+        #[derive(serde::Deserialize)]
+        struct Row {
+            share: Value,
+            node: Node,
+        }
+        #[derive(serde::Deserialize)]
+        struct List {
+            shared: Vec<Row>,
+        }
+        let List { shared } = self.api.drive("GET", "/v1/shared", None)?;
+        let mut out = Vec::new();
+        for Row { share, node } in shared {
+            let Ok(wrapped) = serde_json::from_value::<vsd::WrappedShareKey>(share["wrapped"].clone()) else { continue };
+            let share_id = share["id"].as_str().unwrap_or_default().to_string();
+            let Some(xwing) = self.address_keys.lock().unwrap().get(&wrapped.key_id).map(|k| k.keys.xwing) else { continue };
+            let Ok(key) = vsd::unwrap_share_key(&xwing, &wrapped, &share_id) else { continue };
+            self.share_keys.lock().unwrap().insert(node.id.clone(), (node.key_epoch, key));
+            self.keys.lock().unwrap().insert(node.id.clone(), (node.key_epoch, key));
+            self.remember(&node);
+            let Ok(item) = self.open(&node) else { continue };
+            out.push((Incoming {
+                id: share_id,
+                node_id: node.id.clone(),
+                from: share["from"].as_str().unwrap_or_default().into(),
+                role: share["role"].as_str().unwrap_or("view").into(),
+            }, item));
+        }
+        Ok(out)
+    }
+
+    /// Leaves something shared with you (the owner keeps it).
+    pub fn leave_share(&self, share: &str) -> Result<(), Error> {
+        let _: Value = self.api.drive("DELETE", &format!("/v1/shares/{share}"), None)?;
+        Ok(())
     }
 
     /// A folder by name inside `parent`, made if there isn't one (photo backup's "Camera uploads").
