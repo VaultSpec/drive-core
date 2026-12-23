@@ -1,3 +1,6 @@
 target/
 .DS_Store
 dist/
+
+# Planning notes stay on the computer, not in the repo
+*PLAN*.md
