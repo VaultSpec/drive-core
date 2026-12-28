@@ -2,7 +2,7 @@
 //! the way the web app does (`web/src/live/drive.ts`).
 
 use std::collections::HashMap;
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::sync::Mutex;
 
 use rand::rngs::OsRng;
@@ -369,16 +369,117 @@ impl Drive {
         Ok(node)
     }
 
+    /// Deletes something in Trash for good, with everything inside it; its storage is freed. Returns the usage now.
+    pub fn erase(&self, id: &str) -> Result<Usage, Error> {
+        #[derive(serde::Deserialize)]
+        struct R {
+            usage: Usage,
+        }
+        let R { usage } = self.api.drive("DELETE", &format!("/v1/nodes/{id}"), None)?;
+        self.forget(id);
+        Ok(usage)
+    }
+
+    /// Deletes everything in Trash for good. Returns the usage now.
+    pub fn empty_trash(&self) -> Result<Usage, Error> {
+        #[derive(serde::Deserialize)]
+        struct R {
+            usage: Usage,
+        }
+        let R { usage } = self.api.drive("DELETE", "/v1/trash", None)?;
+        Ok(usage)
+    }
+
     // ─── Content ─────────────────────────────────────────────────────────────
 
     /// Uploads `size` bytes from `reader`, one 4 MiB chunk in memory at a time: a new file in `parent`, or (with
-    /// `existing`) a new version of that file. `progress` gets the bytes sent so far.
+    /// `existing`) a new version of that file. `progress` gets the bytes sent so far. If it fails, the unfinished
+    /// upload is dropped; use `start_upload` and `continue_upload` for uploads that can pick up where they stopped.
     pub fn upload(&self, target: UploadTarget, meta: Meta, size: u64, reader: &mut dyn Read, thumbnail: Option<&[u8]>, progress: &mut dyn FnMut(u64) -> bool) -> Result<Node, Error> {
-        let (signer_address, signer_keys) = self.signer()?;
+        let pending = self.begin(target, meta, size)?;
+        let result = self
+            .send_chunks(&pending.rev, &pending.file, &pending.key, size, pending.count, reader, progress)
+            .and_then(|hashes| self.commit(&pending, &hashes, thumbnail));
+        if result.is_err() {
+            let _ = self.api.drive::<Value>("DELETE", &format!("/v1/uploads/{}", pending.rev), None);
+        }
+        result
+    }
+
+    /// Starts an upload that can be continued later, even after the app restarts: returns a record of it, sealed with
+    /// the drive key, for the app to keep until `continue_upload` finishes it (the server drops unfinished uploads
+    /// after a while).
+    pub fn start_upload(&self, target: UploadTarget, meta: Meta, size: u64) -> Result<crate::vsp::Envelope, Error> {
+        let p = self.begin(target, meta, size)?;
+        let record = UploadRecord { v: 1, rev: p.rev, file: p.file, key: b64(&p.key), size: p.size, count: p.count, meta: p.meta, version: p.version };
+        Ok(self.seal_local(&serde_json::to_vec(&record).expect("record serialises"), UPLOAD_LABEL))
+    }
+
+    /// Sends what the server doesn't have yet of an upload from `start_upload` (all of it the first time), reading
+    /// the same bytes from `reader`, then finishes it. If it stops (no connection, or `progress` says stop), call
+    /// it again later with the same record; `cancel_upload` drops it.
+    pub fn continue_upload(&self, record: &crate::vsp::Envelope, reader: &mut dyn ReadSeek, thumbnail: Option<&[u8]>, progress: &mut dyn FnMut(u64) -> bool) -> Result<Node, Error> {
+        let p = self.pending_from(record)?;
+        #[derive(serde::Deserialize)]
+        struct Stored {
+            index: usize,
+            hash: String,
+        }
+        #[derive(serde::Deserialize)]
+        struct Status {
+            stored: Vec<Stored>,
+        }
+        let Status { stored } = self.api.drive("GET", &format!("/v1/uploads/{}", p.rev), None)?;
+        let have: HashMap<usize, String> = stored.into_iter().map(|c| (c.index, c.hash)).collect();
+        let ck = vsd::content_key(&p.key, &p.file, &p.rev);
+        let mut hashes = Vec::with_capacity(p.count);
+        let mut buf = vec![0u8; CHUNK_SIZE];
+        let mut sent = 0u64;
+        for i in 0..p.count {
+            let want = (p.size - sent).min(CHUNK_SIZE as u64) as usize;
+            if let Some(hash) = have.get(&i) {
+                // Already there: an earlier try sent it (its contents are checked when it's opened, like any chunk)
+                hashes.push(((want + CHUNK_OVERHEAD) as u64, hash.clone()));
+            } else {
+                reader.seek(SeekFrom::Start(sent)).map_err(|e| Error::Io(e.to_string()))?;
+                reader.read_exact(&mut buf[..want]).map_err(|e| Error::Io(e.to_string()))?;
+                let blob = vsd::encrypt_chunk(&mut OsRng, &ck, &buf[..want], &p.file, &p.rev, i, i + 1 == p.count)?;
+                let hash = vsd::chunk_hash(&blob);
+                self.put_chunk(&p.rev, i, &hash, &blob)?;
+                hashes.push((blob.len() as u64, hash));
+            }
+            sent += want as u64;
+            if !progress(sent) {
+                return Err(Error::Cancelled);
+            }
+        }
+        self.commit(&p, &hashes, thumbnail)
+    }
+
+    /// Drops an upload from `start_upload` that won't be finished.
+    pub fn cancel_upload(&self, record: &crate::vsp::Envelope) -> Result<(), Error> {
+        let p = self.pending_from(record)?;
+        match self.api.drive::<Value>("DELETE", &format!("/v1/uploads/{}", p.rev), None) {
+            Ok(_) | Err(Error::Http { status: 404, .. }) => Ok(()),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn pending_from(&self, record: &crate::vsp::Envelope) -> Result<Pending, Error> {
+        let r: UploadRecord = serde_json::from_slice(&open(&self.drive_key, record, UPLOAD_LABEL)?).map_err(|_| Error::Encoding)?;
+        if r.v != 1 {
+            return Err(Error::Version);
+        }
+        let key: Key = crate::vsp::unb64(&r.key)?.try_into().map_err(|_| Error::Damaged)?;
+        Ok(Pending { rev: r.rev, file: r.file, key, size: r.size, count: r.count, meta: r.meta, version: r.version })
+    }
+
+    /// Tells the server about the upload (its space is held from now on).
+    fn begin(&self, target: UploadTarget, meta: Meta, size: u64) -> Result<Pending, Error> {
         let rev = new_id();
         let count = vsd::chunk_count(size);
         let encrypted_size = size + (count * CHUNK_OVERHEAD) as u64;
-        let (file_id, file_key, start) = match &target {
+        let (file, key, start, version) = match &target {
             UploadTarget::NewFile { parent } => {
                 let parent_key = self.key_of(parent)?;
                 let parent_epoch = self.node(parent)?.key_epoch;
@@ -388,53 +489,69 @@ impl Drive {
                     "nodeKey": vsd::seal_node_key(&mut OsRng, &parent_key, &key, &id, parent),
                     "meta": vsd::seal_meta(&mut OsRng, &key, &meta, &id),
                 });
-                (id.clone(), key, json!({ "revisionId": rev, "fileId": id, "size": encrypted_size, "chunkCount": count, "newFile": new_file }))
+                (id.clone(), key, json!({ "revisionId": rev, "fileId": id, "size": encrypted_size, "chunkCount": count, "newFile": new_file }), false)
             }
             UploadTarget::NewVersion { file } => {
                 let key = self.key_of(file)?;
                 let epoch = self.node(file)?.key_epoch;
-                (file.clone(), key, json!({ "revisionId": rev, "fileId": file, "size": encrypted_size, "chunkCount": count, "keyEpoch": epoch }))
+                (file.clone(), key, json!({ "revisionId": rev, "fileId": file, "size": encrypted_size, "chunkCount": count, "keyEpoch": epoch }), true)
             }
         };
         let _: Value = self.api.drive("POST", "/v1/uploads", Some(start))?;
-        let result = self.send_chunks(&rev, &file_id, &file_key, size, count, reader, progress).and_then(|hashes| {
-            let ck = vsd::content_key(&file_key, &file_id, &rev);
-            let manifest = vsd::Manifest {
-                v: 1,
-                size,
-                chunks: hashes.iter().map(|(s, h)| vsd::ChunkRef { size: *s, hash: h.clone() }).collect(),
-                author: signer_address.clone(),
-                created: now_iso(),
-            };
-            let (sealed, bytes) = vsd::seal_manifest(&mut OsRng, &ck, &manifest, &file_id, &rev);
-            let mut commit = json!({
-                "manifest": sealed,
-                "signature": vsd::sign_revision(&signer_keys, &file_id, &rev, &bytes),
-                "author": signer_address,
-                "chunks": hashes.iter().map(|(_, h)| h.clone()).collect::<Vec<_>>(),
-            });
-            if let Some(t) = thumbnail {
-                commit["thumbnail"] = serde_json::to_value(vsd::seal_thumbnail(&mut OsRng, &file_key, t, &file_id, &rev)).unwrap();
-            }
-            if matches!(target, UploadTarget::NewVersion { .. }) {
-                commit["meta"] = serde_json::to_value(vsd::seal_meta(&mut OsRng, &file_key, &meta, &file_id)).unwrap();
-            }
-            #[derive(serde::Deserialize)]
-            struct One {
-                node: Node,
-            }
-            let One { node } = self.api.drive("POST", &format!("/v1/uploads/{rev}/commit"), Some(commit))?;
-            Ok(node)
+        Ok(Pending { rev, file, key, size, count, meta, version })
+    }
+
+    /// Every chunk is in: the signed manifest makes the file (or its new version) appear.
+    fn commit(&self, p: &Pending, hashes: &[(u64, String)], thumbnail: Option<&[u8]>) -> Result<Node, Error> {
+        let (signer_address, signer_keys) = self.signer()?;
+        let ck = vsd::content_key(&p.key, &p.file, &p.rev);
+        let manifest = vsd::Manifest {
+            v: 1,
+            size: p.size,
+            chunks: hashes.iter().map(|(s, h)| vsd::ChunkRef { size: *s, hash: h.clone() }).collect(),
+            author: signer_address.clone(),
+            created: now_iso(),
+        };
+        let (sealed, bytes) = vsd::seal_manifest(&mut OsRng, &ck, &manifest, &p.file, &p.rev);
+        let mut commit = json!({
+            "manifest": sealed,
+            "signature": vsd::sign_revision(&signer_keys, &p.file, &p.rev, &bytes),
+            "author": signer_address,
+            "chunks": hashes.iter().map(|(_, h)| h.clone()).collect::<Vec<_>>(),
         });
-        match result {
-            Ok(node) => {
-                self.keys.lock().unwrap().insert(node.id.clone(), (node.key_epoch, file_key));
-                self.remember(&node);
-                Ok(node)
-            }
-            Err(e) => {
-                let _ = self.api.drive::<Value>("DELETE", &format!("/v1/uploads/{rev}"), None);
-                Err(e)
+        if let Some(t) = thumbnail {
+            commit["thumbnail"] = serde_json::to_value(vsd::seal_thumbnail(&mut OsRng, &p.key, t, &p.file, &p.rev)).unwrap();
+        }
+        if p.version {
+            commit["meta"] = serde_json::to_value(vsd::seal_meta(&mut OsRng, &p.key, &p.meta, &p.file)).unwrap();
+        }
+        #[derive(serde::Deserialize)]
+        struct One {
+            node: Node,
+        }
+        let One { node } = self.api.drive("POST", &format!("/v1/uploads/{}/commit", p.rev), Some(commit))?;
+        self.keys.lock().unwrap().insert(node.id.clone(), (node.key_epoch, p.key));
+        self.remember(&node);
+        Ok(node)
+    }
+
+    /// Sends one encrypted chunk straight to storage, trying again a few times if the connection drops.
+    fn put_chunk(&self, rev: &str, index: usize, hash: &str, blob: &[u8]) -> Result<(), Error> {
+        #[derive(serde::Deserialize)]
+        struct Url {
+            url: String,
+        }
+        #[derive(serde::Deserialize)]
+        struct Urls {
+            urls: Vec<Url>,
+        }
+        let mut tries = 0;
+        loop {
+            let Urls { urls } = self.api.drive("POST", &format!("/v1/uploads/{rev}/urls"), Some(json!({ "chunks": [{ "index": index, "hash": hash }] })))?;
+            match self.api.put_blob(&urls[0].url, blob) {
+                Ok(()) => return Ok(()),
+                Err(Error::Network(_)) if tries < 3 => tries += 1,
+                Err(e) => return Err(e),
             }
         }
     }
@@ -450,23 +567,7 @@ impl Drive {
             reader.read_exact(&mut buf[..want]).map_err(|e| Error::Io(e.to_string()))?;
             let blob = vsd::encrypt_chunk(&mut OsRng, &ck, &buf[..want], file, rev, i, i + 1 == count)?;
             let hash = vsd::chunk_hash(&blob);
-            #[derive(serde::Deserialize)]
-            struct Url {
-                url: String,
-            }
-            #[derive(serde::Deserialize)]
-            struct Urls {
-                urls: Vec<Url>,
-            }
-            let mut tries = 0;
-            loop {
-                let Urls { urls } = self.api.drive("POST", &format!("/v1/uploads/{rev}/urls"), Some(json!({ "chunks": [{ "index": i, "hash": hash }] })))?;
-                match self.api.put_blob(&urls[0].url, &blob) {
-                    Ok(()) => break,
-                    Err(Error::Network(_)) if tries < 3 => tries += 1,
-                    Err(e) => return Err(e),
-                }
-            }
+            self.put_chunk(rev, i, &hash, &blob)?;
             sent += want as u64;
             if !progress(sent) {
                 return Err(Error::Cancelled);
@@ -825,23 +926,145 @@ impl Drive {
         if self.account.addresses.iter().any(|a| a.to_lowercase() == address) {
             return Err(Error::Setup("That’s one of your own addresses.".into()));
         }
-        let entry: DirectoryEntry = match self.api.mail("GET", &format!("/v1/directory?address={}", urlencode(&address)), None) {
-            Ok(e) => e,
-            Err(Error::Http { status: 404, .. }) => return Err(Error::Setup(format!("{address} doesn’t have a VaultSpec address key yet. Make a link instead."))),
-            Err(e) => return Err(e),
-        };
-        let public = PublicKeys::from_json(&entry.public_keys)?;
-        if !public.verify(&address_key_message(&address, &public), &entry.signature) {
-            return Err(Error::Setup(format!("{address}’s published key isn’t signed properly, so it wasn’t used.")));
-        }
+        let (public, key_id) = self.published_key(&address, "Make a link instead.")?;
         let key = self.key_of(id)?;
         let epoch = self.node(id)?.key_epoch;
         let share = new_id();
         let _: Value = self.api.drive("POST", "/v1/shares", Some(json!({
             "id": share, "nodeId": id, "keyEpoch": epoch, "address": address, "from": self.account.email.to_lowercase(), "role": role,
-            "wrapped": vsd::wrap_share_key(&mut OsRng, &public.xwing, &key, &share, &entry.id)?,
+            "wrapped": vsd::wrap_share_key(&mut OsRng, &public.xwing, &key, &share, &key_id)?,
         })))?;
         Ok(ShareInfo { id: share, node_id: id.into(), address, role: role.into() })
+    }
+
+    /// An address's published key and its id, checked against its own signature. `otherwise` says what to do
+    /// when it has none.
+    fn published_key(&self, address: &str, otherwise: &str) -> Result<(PublicKeys, String), Error> {
+        let entry: DirectoryEntry = match self.api.mail("GET", &format!("/v1/directory?address={}", urlencode(address)), None) {
+            Ok(e) => e,
+            Err(Error::Http { status: 404, .. }) => return Err(Error::Setup(format!("{address} doesn’t have a VaultSpec address key yet. {otherwise}"))),
+            Err(e) => return Err(e),
+        };
+        let public = PublicKeys::from_json(&entry.public_keys)?;
+        if !public.verify(&address_key_message(address, &public), &entry.signature) {
+            return Err(Error::Setup(format!("{address}’s published key isn’t signed properly, so it wasn’t used.")));
+        }
+        Ok((public, entry.id))
+    }
+
+    /// Changes what someone you shared with can do: "view" or "edit".
+    pub fn set_role(&self, share: &str, role: &str) -> Result<(), Error> {
+        let _: Value = self.api.drive("PATCH", &format!("/v1/shares/{share}"), Some(json!({ "role": role })))?;
+        Ok(())
+    }
+
+    /// Changes a link's expiry and download limit (None for no limit). Its password can only be set when it's made.
+    pub fn update_link(&self, link: &str, expires_at: Option<&str>, max_downloads: Option<u64>) -> Result<(), Error> {
+        let _: Value = self.api.drive("PATCH", &format!("/v1/links/{link}"), Some(json!({ "expiresAt": expires_at, "maxDownloads": max_downloads })))?;
+        Ok(())
+    }
+
+    /// Stops sharing with someone, then gives the item and everything inside new keys, so what's written from now on
+    /// can't be opened with keys they kept. Returns how many items got new keys.
+    pub fn unshare(&self, share: &str) -> Result<usize, Error> {
+        let _: Value = self.api.drive("DELETE", &format!("/v1/shares/{share}"), None)?;
+        self.finish_removals()
+    }
+
+    /// Gives new keys to whatever still needs them after someone was removed (perhaps on another device that stopped
+    /// before it finished). Safe to call any time: with nothing waiting it only reads the tree. Returns how many
+    /// items got new keys.
+    pub fn finish_removals(&self) -> Result<usize, Error> {
+        let mut rows = self.own_tree()?;
+        let pending: Vec<String> = rows.values().filter(|r| r.rekey_needed).map(|r| r.id.clone()).collect();
+        // The highest first: new keys for it cover everything below
+        let tops: Vec<String> = pending.iter().filter(|r| !pending.iter().any(|o| o != *r && is_below(&rows, r, o))).cloned().collect();
+        let mut done = 0;
+        for top in tops {
+            let mut attempt = 0;
+            loop {
+                match self.rekey(&top, &rows) {
+                    Ok(n) => { done += n; break }
+                    Err(Error::Http { status: 409, code, .. }) if code == "tree_changed" && attempt < 2 => {
+                        attempt += 1;
+                        rows = self.own_tree()?;
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        Ok(done)
+    }
+
+    /// Every item of this account that isn't purged, Trash included, as the server has it now.
+    fn own_tree(&self) -> Result<HashMap<String, Node>, Error> {
+        let mut rows = HashMap::new();
+        let mut since = 0;
+        loop {
+            let page: Changes = self.api.drive("GET", &format!("/v1/changes?since={since}&limit=1000"), None)?;
+            for n in page.nodes {
+                if n.purged { rows.remove(&n.id); } else { self.remember(&n); rows.insert(n.id.clone(), n); }
+            }
+            since = page.cursor;
+            if !page.more { break }
+        }
+        Ok(rows)
+    }
+
+    /// New keys for a node and everything below it, its shares and links re-wrapped, sent as one change.
+    fn rekey(&self, top: &str, rows: &HashMap<String, Node>) -> Result<usize, Error> {
+        let node = rows.get(top).ok_or(Error::Damaged)?;
+        let parent = node.parent_id.clone().ok_or_else(|| Error::Setup("Your top folder keeps its key.".into()))?;
+        let parent_key = self.key_of(&parent)?;
+        let mut children: HashMap<&str, Vec<&Node>> = HashMap::new();
+        for r in rows.values() {
+            if let Some(p) = r.parent_id.as_deref() { children.entry(p).or_default().push(r) }
+        }
+        let mut fresh: HashMap<String, (u32, Key)> = HashMap::new();
+        let mut nodes = Vec::new();
+        let mut stack: Vec<(&Node, Key)> = vec![(node, parent_key)];
+        while let Some((r, new_parent_key)) = stack.pop() {
+            let old = self.key_of(&r.id).map_err(|_| Error::Setup("Part of it can’t be opened on this device, so it can’t get new keys.".into()))?;
+            let key: Key = random(&mut OsRng);
+            let meta = vsd::open_meta(&old, r.meta.as_ref().ok_or(Error::Damaged)?, &r.id)?;
+            let p = r.parent_id.as_deref().ok_or(Error::Damaged)?;
+            let mut n = json!({
+                "id": r.id, "keyEpoch": r.key_epoch,
+                "nodeKey": vsd::seal_node_key(&mut OsRng, &new_parent_key, &key, &r.id, p),
+                "meta": vsd::seal_meta(&mut OsRng, &key, &meta, &r.id),
+            });
+            if r.kind == "file" {
+                n["priorKey"] = serde_json::to_value(vsd::seal_prior_key(&mut OsRng, &key, &old, &r.id, r.key_epoch)).unwrap();
+            }
+            nodes.push(n);
+            fresh.insert(r.id.clone(), (r.key_epoch + 1, key));
+            for c in children.get(r.id.as_str()).into_iter().flatten() { stack.push((c, key)) }
+        }
+        let v: Value = self.api.drive("GET", "/v1/sharing", None)?;
+        let mut shares = Vec::new();
+        for s in v["shares"].as_array().cloned().unwrap_or_default() {
+            let Some((_, key)) = s["nodeId"].as_str().and_then(|n| fresh.get(n)) else { continue };
+            let (id, address) = (s["id"].as_str().unwrap_or_default(), s["address"].as_str().unwrap_or_default());
+            let (public, key_id) = self.published_key(address, "Stop sharing with them first.")?;
+            shares.push(json!({ "id": id, "wrapped": vsd::wrap_share_key(&mut OsRng, &public.xwing, key, id, &key_id)? }));
+        }
+        let root_key = self.key_of(&self.root_id()?)?;
+        let mut links = Vec::new();
+        for l in v["links"].as_array().cloned().unwrap_or_default() {
+            let Some(node_id) = l["nodeId"].as_str() else { continue };
+            let Some((_, key)) = fresh.get(node_id) else { continue };
+            let id = l["id"].as_str().unwrap_or_default();
+            let record: crate::vsp::Envelope = serde_json::from_value(l["ownerRecord"].clone()).map_err(|_| Error::Damaged)?;
+            let (_, link_key) = vsd::open_link_owner(&root_key, &record, id)?;
+            links.push(json!({ "id": id, "nodeKey": vsd::seal_link_node_key(&mut OsRng, &link_key, key, id, node_id) }));
+        }
+        let count = nodes.len();
+        let _: Value = self.api.drive("POST", &format!("/v1/nodes/{top}/rekey"), Some(json!({ "nodes": nodes, "shares": shares, "links": links })))?;
+        for (id, (epoch, key)) in fresh {
+            self.forget(&id);
+            self.keys.lock().unwrap().insert(id, (epoch, key));
+        }
+        Ok(count)
     }
 
     /// The narrow key set photo backup runs with (see [`BackupGrant`]).
@@ -918,6 +1141,47 @@ impl Drive {
         self.create_folder(parent, name)
     }
 }
+
+/// Whether `id` is somewhere inside `ancestor`.
+fn is_below(rows: &HashMap<String, Node>, id: &str, ancestor: &str) -> bool {
+    let mut at = rows.get(id).and_then(|r| r.parent_id.clone());
+    while let Some(p) = at {
+        if p == ancestor { return true }
+        at = rows.get(&p).and_then(|r| r.parent_id.clone());
+    }
+    false
+}
+
+/// What `continue_upload` reads from: the file again, from any point.
+pub trait ReadSeek: Read + Seek {}
+impl<T: Read + Seek> ReadSeek for T {}
+
+/// An upload under way, as `begin` made it.
+struct Pending {
+    rev: String,
+    file: String,
+    key: Key,
+    size: u64,
+    count: usize,
+    meta: Meta,
+    /// A new version of an existing file (its metadata is sent at commit).
+    version: bool,
+}
+
+/// What finishes an upload later: `Pending`, sealed with the drive key for the app to keep.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct UploadRecord {
+    v: u8,
+    rev: String,
+    file: String,
+    key: String,
+    size: u64,
+    count: usize,
+    meta: Meta,
+    version: bool,
+}
+
+const UPLOAD_LABEL: &str = "vsd:v1:upload";
 
 pub enum UploadTarget {
     NewFile { parent: String },

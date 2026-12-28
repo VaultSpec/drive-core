@@ -221,8 +221,7 @@ impl DriveClient {
     }
 
     pub fn storage(&self) -> Result<Storage, DriveError> {
-        let u = self.drive.usage()?;
-        Ok(Storage { used: u.used as i64, limit: u.limit as i64, max_file: u.max_file.map(|m| m as i64), plan: u.plan })
+        Ok(storage(self.drive.usage()?))
     }
 
     pub fn create_folder(&self, parent_id: String, name: String) -> Result<Entry, DriveError> {
@@ -254,6 +253,16 @@ impl DriveClient {
         Ok(())
     }
 
+    /// Deletes something in Trash for good, with everything inside; returns the storage used now.
+    pub fn erase(&self, id: String) -> Result<Storage, DriveError> {
+        Ok(storage(self.drive.erase(&id)?))
+    }
+
+    /// Deletes everything in Trash for good; returns the storage used now.
+    pub fn empty_trash(&self) -> Result<Storage, DriveError> {
+        Ok(storage(self.drive.empty_trash()?))
+    }
+
     /// Uploads the file at `path` (encrypted here, 4 MiB at a time) into `parent_id`, or as a new version of
     /// `existing_id`. `thumbnail` is a small JPEG the app made, sealed like the file.
     #[allow(clippy::too_many_arguments)]
@@ -272,6 +281,38 @@ impl DriveClient {
         // SAFETY: the caller keeps `fd` open for this call; we only clone it into a descriptor we own.
         let owned = unsafe { BorrowedFd::borrow_raw(fd) }.try_clone_to_owned().map_err(|e| DriveError::Failed { reason: e.to_string() })?;
         self.upload_file(File::from(owned), name, media_type, modified_ms, parent_id, existing_id, thumbnail, transfer)
+    }
+
+    /// Starts an upload that can pick up where it stopped, even after the app restarts. Returns its record (sealed
+    /// with the drive key): keep it with the queued upload, and pass it to `continue_upload` until that succeeds.
+    #[allow(clippy::too_many_arguments)]
+    pub fn start_upload(&self, name: String, media_type: String, size: i64, modified_ms: Option<i64>, parent_id: Option<String>, existing_id: Option<String>) -> Result<String, DriveError> {
+        let size = u64::try_from(size).map_err(|_| DriveError::Failed { reason: "bad size".into() })?;
+        let meta = Meta { v: 1, name, kind: Kind::File, media_type: Some(media_type), size: Some(size), modified: modified_ms.map(core::drive::iso_from_unix_millis) };
+        let record = self.drive.start_upload(target_of(parent_id, existing_id)?, meta, size)?;
+        Ok(serde_json::to_string(&record).expect("an envelope serialises"))
+    }
+
+    /// Sends what's missing of the upload in `record` from the file at `path` (the same bytes as when it started),
+    /// then finishes it. If it fails, call it again later; `cancel_upload` drops it.
+    pub fn continue_upload(&self, record: String, path: String, thumbnail: Option<Vec<u8>>, transfer: Arc<dyn Transfer>) -> Result<Entry, DriveError> {
+        let f = File::open(&path).map_err(|e| DriveError::Failed { reason: e.to_string() })?;
+        self.continue_from(record, f, thumbnail, transfer)
+    }
+
+    /// The same as `continue_upload`, from a file descriptor open for reading (duplicated; the caller closes its own).
+    #[cfg(unix)]
+    pub fn continue_upload_fd(&self, record: String, fd: i32, thumbnail: Option<Vec<u8>>, transfer: Arc<dyn Transfer>) -> Result<Entry, DriveError> {
+        use std::os::fd::BorrowedFd;
+        if fd < 0 { return Err(DriveError::Failed { reason: "no file to read".into() }) }
+        // SAFETY: the caller keeps `fd` open for this call; we only clone it into a descriptor we own.
+        let owned = unsafe { BorrowedFd::borrow_raw(fd) }.try_clone_to_owned().map_err(|e| DriveError::Failed { reason: e.to_string() })?;
+        self.continue_from(record, File::from(owned), thumbnail, transfer)
+    }
+
+    /// Drops an upload that won't be finished.
+    pub fn cancel_upload(&self, record: String) -> Result<(), DriveError> {
+        Ok(self.drive.cancel_upload(&envelope_of(&record)?)?)
     }
 
     /// Downloads the current version into `path`, checking its signature and every chunk; a half-written file is
@@ -348,6 +389,28 @@ impl DriveClient {
 
     pub fn remove_link(&self, link_id: String) -> Result<(), DriveError> {
         Ok(self.drive.remove_link(&link_id)?)
+    }
+
+    /// A link's expiry and download limit; None for none. Both are set, so pass the one you aren't changing too.
+    pub fn update_link(&self, link_id: String, expires_at: Option<String>, max_downloads: Option<i64>) -> Result<(), DriveError> {
+        Ok(self.drive.update_link(&link_id, expires_at.as_deref(), max_downloads.map(|m| m.max(1) as u64))?)
+    }
+
+    /// What someone you shared with can do: `view` or `edit`.
+    pub fn set_role(&self, share_id: String, role: String) -> Result<(), DriveError> {
+        Ok(self.drive.set_role(&share_id, &role)?)
+    }
+
+    /// Stops sharing with someone, then gives the item and everything inside new keys. Returns how many items got
+    /// new keys. If it stops partway, `finish_removals` (run at start) completes it.
+    pub fn unshare(&self, share_id: String) -> Result<i64, DriveError> {
+        Ok(self.drive.unshare(&share_id)? as i64)
+    }
+
+    /// Completes new keys left waiting after someone was removed, here or on another device. Cheap when nothing is
+    /// waiting; call it after `start`.
+    pub fn finish_removals(&self) -> Result<i64, DriveError> {
+        Ok(self.drive.finish_removals()? as i64)
     }
 
     /// Shares with a VaultSpec address (`view` or `edit`).
@@ -430,6 +493,12 @@ mod tests {
 
 impl DriveClient {
     #[allow(clippy::too_many_arguments)]
+    fn continue_from(&self, record: String, mut f: File, thumbnail: Option<Vec<u8>>, transfer: Arc<dyn Transfer>) -> Result<Entry, DriveError> {
+        let size = f.metadata().map_err(|e| DriveError::Failed { reason: e.to_string() })?.len();
+        let node = self.drive.continue_upload(&envelope_of(&record)?, &mut f, thumbnail.as_deref(), &mut |done| transfer.progress(done as i64, size as i64))?;
+        Ok(entry(self.drive.open(&node)?))
+    }
+
     fn upload_file(&self, f: File, name: String, media_type: String, modified_ms: Option<i64>, parent_id: Option<String>, existing_id: Option<String>, thumbnail: Option<Vec<u8>>, transfer: Arc<dyn Transfer>) -> Result<Entry, DriveError> {
         upload_into(&self.drive, f, name, media_type, modified_ms, parent_id, existing_id, thumbnail, transfer)
     }
@@ -446,12 +515,7 @@ fn upload_into(drive: &Drive, mut f: File, name: String, media_type: String, mod
         size: Some(size),
         modified: modified_ms.map(core::drive::iso_from_unix_millis),
     };
-    let target = match (existing_id, parent_id) {
-        (Some(file), _) => UploadTarget::NewVersion { file },
-        (None, Some(parent)) => UploadTarget::NewFile { parent },
-        (None, None) => return Err(DriveError::Failed { reason: "upload needs a folder or a file".into() }),
-    };
-    let node = drive.upload(target, meta, size, &mut f, thumbnail.as_deref(), &mut |done| transfer.progress(done as i64, size as i64))?;
+    let node = drive.upload(target_of(parent_id, existing_id)?, meta, size, &mut f, thumbnail.as_deref(), &mut |done| transfer.progress(done as i64, size as i64))?;
     Ok(entry(drive.open(&node)?))
 }
 
@@ -486,4 +550,20 @@ impl BackupClient {
         let owned = unsafe { BorrowedFd::borrow_raw(fd) }.try_clone_to_owned().map_err(|e| DriveError::Failed { reason: e.to_string() })?;
         upload_into(&self.drive, File::from(owned), name, media_type, modified_ms, Some(self.folder.clone()), None, thumbnail, transfer)
     }
+}
+
+fn storage(u: core::api::Usage) -> Storage {
+    Storage { used: u.used as i64, limit: u.limit as i64, max_file: u.max_file.map(|m| m as i64), plan: u.plan }
+}
+
+fn target_of(parent_id: Option<String>, existing_id: Option<String>) -> Result<UploadTarget, DriveError> {
+    match (existing_id, parent_id) {
+        (Some(file), _) => Ok(UploadTarget::NewVersion { file }),
+        (None, Some(parent)) => Ok(UploadTarget::NewFile { parent }),
+        (None, None) => Err(DriveError::Failed { reason: "upload needs a folder or a file".into() }),
+    }
+}
+
+fn envelope_of(record: &str) -> Result<core::vsp::Envelope, DriveError> {
+    serde_json::from_str(record).map_err(|_| DriveError::Failed { reason: "That upload's record is damaged. Start it again.".into() })
 }
