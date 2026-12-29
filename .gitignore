@@ -6,3 +6,4 @@ dist/
 *PLAN*.md
 .build/
 .swiftpm/
+.cargo-home/

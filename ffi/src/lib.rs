@@ -274,13 +274,9 @@ impl DriveClient {
     /// The same as `upload`, from a file descriptor already open for reading (Android hands these out for picked and
     /// shared files, which can't be opened again by path). The descriptor is duplicated: the caller still owns and
     /// closes its own.
-    #[cfg(unix)]
     pub fn upload_fd(&self, fd: i32, name: String, media_type: String, modified_ms: Option<i64>, parent_id: Option<String>, existing_id: Option<String>, thumbnail: Option<Vec<u8>>, transfer: Arc<dyn Transfer>) -> Result<Entry, DriveError> {
-        use std::os::fd::BorrowedFd;
-        if fd < 0 { return Err(DriveError::Failed { reason: "no file to read".into() }) }
-        // SAFETY: the caller keeps `fd` open for this call; we only clone it into a descriptor we own.
-        let owned = unsafe { BorrowedFd::borrow_raw(fd) }.try_clone_to_owned().map_err(|e| DriveError::Failed { reason: e.to_string() })?;
-        self.upload_file(File::from(owned), name, media_type, modified_ms, parent_id, existing_id, thumbnail, transfer)
+        let owned = dup_fd(fd)?;
+        self.upload_file(owned, name, media_type, modified_ms, parent_id, existing_id, thumbnail, transfer)
     }
 
     /// Starts an upload that can pick up where it stopped, even after the app restarts. Returns its record (sealed
@@ -301,13 +297,9 @@ impl DriveClient {
     }
 
     /// The same as `continue_upload`, from a file descriptor open for reading (duplicated; the caller closes its own).
-    #[cfg(unix)]
     pub fn continue_upload_fd(&self, record: String, fd: i32, thumbnail: Option<Vec<u8>>, transfer: Arc<dyn Transfer>) -> Result<Entry, DriveError> {
-        use std::os::fd::BorrowedFd;
-        if fd < 0 { return Err(DriveError::Failed { reason: "no file to read".into() }) }
-        // SAFETY: the caller keeps `fd` open for this call; we only clone it into a descriptor we own.
-        let owned = unsafe { BorrowedFd::borrow_raw(fd) }.try_clone_to_owned().map_err(|e| DriveError::Failed { reason: e.to_string() })?;
-        self.continue_from(record, File::from(owned), thumbnail, transfer)
+        let owned = dup_fd(fd)?;
+        self.continue_from(record, owned, thumbnail, transfer)
     }
 
     /// Drops an upload that won't be finished.
@@ -541,15 +533,27 @@ impl BackupClient {
     }
 
     /// Uploads an open file into the backup folder (the descriptor is duplicated; the caller closes its own).
-    #[cfg(unix)]
     #[allow(clippy::too_many_arguments)]
     pub fn upload_fd(&self, fd: i32, name: String, media_type: String, modified_ms: Option<i64>, thumbnail: Option<Vec<u8>>, transfer: Arc<dyn Transfer>) -> Result<Entry, DriveError> {
-        use std::os::fd::BorrowedFd;
-        if fd < 0 { return Err(DriveError::Failed { reason: "no file to read".into() }) }
-        // SAFETY: the caller keeps `fd` open for this call; we only clone it into a descriptor we own.
-        let owned = unsafe { BorrowedFd::borrow_raw(fd) }.try_clone_to_owned().map_err(|e| DriveError::Failed { reason: e.to_string() })?;
-        upload_into(&self.drive, File::from(owned), name, media_type, modified_ms, Some(self.folder.clone()), None, thumbnail, transfer)
+        let owned = dup_fd(fd)?;
+        upload_into(&self.drive, owned, name, media_type, modified_ms, Some(self.folder.clone()), None, thumbnail, transfer)
     }
+}
+
+/// A file of our own from a descriptor the caller keeps open (Android's picked and shared files). The calls that take
+/// one are in every build, so the bindings are the same everywhere; on Windows they say so and do nothing.
+#[cfg(unix)]
+fn dup_fd(fd: i32) -> Result<File, DriveError> {
+    use std::os::fd::BorrowedFd;
+    if fd < 0 { return Err(DriveError::Failed { reason: "no file to read".into() }) }
+    // SAFETY: the caller keeps `fd` open for this call; we only clone it into a descriptor we own.
+    let owned = unsafe { BorrowedFd::borrow_raw(fd) }.try_clone_to_owned().map_err(|e| DriveError::Failed { reason: e.to_string() })?;
+    Ok(File::from(owned))
+}
+
+#[cfg(not(unix))]
+fn dup_fd(_fd: i32) -> Result<File, DriveError> {
+    Err(DriveError::Failed { reason: "file descriptors are for Android and Linux; pass a path".into() })
 }
 
 fn storage(u: core::api::Usage) -> Storage {
